@@ -279,6 +279,10 @@ func TestBuilders(t *testing.T) {
 		{"ping", Ping("8.8.8.8"), `{"name":"ping","args":{"host":"8.8.8.8"}}`},
 		{"ping options", Ping("8.8.8.8", PingCount(2), PingTimeout(1500*time.Millisecond), PingSize(32), PingInterface("wan")),
 			`{"name":"ping","args":{"host":"8.8.8.8","count":2,"timeout_ms":1500,"size":32,"interface":"wan"}}`},
+		{"download_test", DownloadTest("http://h/f"), `{"name":"download_test","args":{"url":"http://h/f"}}`},
+		{"download_test options", DownloadTest("ftp://h/f", TransferInterface("wan"), TransferDSCP(0), TransferPriority(5), TransferConnections(4)),
+			`{"name":"download_test","args":{"url":"ftp://h/f","interface":"wan","dscp":0,"ethernet_priority":5,"connections":4}}`},
+		{"upload_test", UploadTest("http://h/u", 1000), `{"name":"upload_test","args":{"url":"http://h/u","file_length":1000}}`},
 	} {
 		b, err := json.Marshal(tc.task)
 		if err != nil {
@@ -328,5 +332,21 @@ func TestNewValidation(t *testing.T) {
 	c, _ = New("http://127.0.0.1:8081", WithHTTPClient(hc))
 	if c.hc != hc {
 		t.Error("WithHTTPClient did not apply")
+	}
+}
+
+func TestDiagnosticResultOf(t *testing.T) {
+	if r, err := DiagnosticResultOf(Task{Status: "running", Result: json.RawMessage(`{"phase":"requested"}`)}); r != nil || err != nil {
+		t.Fatalf("running = %+v, %v; want nil", r, err)
+	}
+	r, err := DiagnosticResultOf(Task{Status: "done", Result: json.RawMessage(
+		`{"state":"Completed","bytes":104857600,"total_bytes":105000000,"duration_ms":8392,"throughput_bps":99959581,"raw":{"X":"1"}}`)})
+	if err != nil || r.State != "Completed" || r.Bytes != 104857600 || r.TotalBytes == nil ||
+		*r.TotalBytes != 105000000 || r.DurationMS != 8392 || r.ThroughputBPS != 99959581 || r.Raw["X"] != "1" {
+		t.Fatalf("done = %+v, %v", r, err)
+	}
+	r, _ = DiagnosticResultOf(Task{Status: "failed", Result: json.RawMessage(`{"state":"Error_Timeout","bytes":0}`)})
+	if r == nil || r.State != "Error_Timeout" || r.TotalBytes != nil {
+		t.Fatalf("failed = %+v", r)
 	}
 }

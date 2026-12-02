@@ -97,6 +97,115 @@ func Ping(host string, opts ...PingOption) Task {
 	return Task{Name: "ping", Args: jsonArgs(a)}
 }
 
+// DownloadArgs is the args of a download_test task (TR-143
+// DownloadDiagnostics). Only URL is required; nil and zero fields are not
+// written to the device.
+type DownloadArgs struct {
+	URL              string `json:"url"`
+	Interface        string `json:"interface,omitempty"`
+	DSCP             *int   `json:"dscp,omitempty"`
+	EthernetPriority *int   `json:"ethernet_priority,omitempty"`
+	Connections      int    `json:"connections,omitempty"`
+}
+
+// UploadArgs is the args of an upload_test task (TR-143 UploadDiagnostics).
+// URL and FileLength are required.
+type UploadArgs struct {
+	URL              string `json:"url"`
+	FileLength       int64  `json:"file_length"`
+	Interface        string `json:"interface,omitempty"`
+	DSCP             *int   `json:"dscp,omitempty"`
+	EthernetPriority *int   `json:"ethernet_priority,omitempty"`
+	Connections      int    `json:"connections,omitempty"`
+}
+
+// TransferOption tunes a download_test or upload_test task.
+type TransferOption func(*transferOpts)
+
+type transferOpts struct {
+	iface       string
+	dscp, prio  *int
+	connections int
+}
+
+// TransferInterface sets the device interface the test runs on.
+func TransferInterface(name string) TransferOption {
+	return func(o *transferOpts) { o.iface = name }
+}
+
+// TransferDSCP sets the DSCP of the test traffic, 0-63.
+func TransferDSCP(v int) TransferOption { return func(o *transferOpts) { o.dscp = &v } }
+
+// TransferPriority sets the Ethernet priority of the test traffic, 0-7.
+func TransferPriority(v int) TransferOption { return func(o *transferOpts) { o.prio = &v } }
+
+// TransferConnections sets the number of parallel connections, 1-8. Opticore
+// writes it only when the device reports NumberOfConnections.
+func TransferConnections(n int) TransferOption {
+	return func(o *transferOpts) { o.connections = n }
+}
+
+func transfer(opts []TransferOption) transferOpts {
+	var o transferOpts
+	for _, f := range opts {
+		f(&o)
+	}
+	return o
+}
+
+// DownloadTest builds a download_test task: the device downloads url (http or
+// ftp) and reports the throughput. Read the result with DiagnosticResultOf.
+func DownloadTest(url string, opts ...TransferOption) Task {
+	o := transfer(opts)
+	return Task{Name: "download_test", Args: jsonArgs(DownloadArgs{
+		URL: url, Interface: o.iface, DSCP: o.dscp, EthernetPriority: o.prio, Connections: o.connections,
+	})}
+}
+
+// UploadTest builds an upload_test task: the device uploads fileLength bytes
+// to url (http or ftp) and reports the throughput.
+func UploadTest(url string, fileLength int64, opts ...TransferOption) Task {
+	o := transfer(opts)
+	return Task{Name: "upload_test", Args: jsonArgs(UploadArgs{
+		URL: url, FileLength: fileLength, Interface: o.iface, DSCP: o.dscp,
+		EthernetPriority: o.prio, Connections: o.connections,
+	})}
+}
+
+// DiagnosticResult is the result of a finished download_test or upload_test.
+// Times are the device's TR-143 dateTime strings as reported.
+type DiagnosticResult struct {
+	State               string `json:"state"`
+	ROMTime             string `json:"rom_time"`
+	BOMTime             string `json:"bom_time"`
+	EOMTime             string `json:"eom_time"`
+	TCPOpenRequestTime  string `json:"tcp_open_request_time"`
+	TCPOpenResponseTime string `json:"tcp_open_response_time"`
+	// Bytes is TestBytesReceived (download) or TestFileLength (upload).
+	Bytes int64 `json:"bytes"`
+	// TotalBytes is TotalBytesReceived or TotalBytesSent; nil when the device
+	// does not report it.
+	TotalBytes    *int64 `json:"total_bytes,omitempty"`
+	DurationMS    int64  `json:"duration_ms"`
+	ThroughputBPS int64  `json:"throughput_bps"`
+	IPAddressUsed string `json:"ip_address_used"`
+	// Raw is every leaf read, keyed relative to the diagnostics object.
+	Raw map[string]string `json:"raw"`
+}
+
+// DiagnosticResultOf decodes a download_test or upload_test result. It
+// returns nil while the test is still waiting for the device.
+func DiagnosticResultOf(t Task) (*DiagnosticResult, error) {
+	if len(t.Result) == 0 || t.Status == "pending" || t.Status == "running" {
+		return nil, nil
+	}
+	var r DiagnosticResult
+	if err := json.Unmarshal(t.Result, &r); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
 // CreateTasks enqueues one task or an ordered batch for a device. An empty
 // idemKey omits the Idempotency-Key header.
 func (c *Client) CreateTasks(ctx context.Context, deviceID string, tasks []Task, idemKey string) ([]Task, error) {
