@@ -1205,6 +1205,13 @@ func TestPingTwoSessionFlow(t *testing.T) {
 				res.Avg != 3 || res.Min != 2 || res.Max != 5 {
 				t.Errorf("result = %+v", res)
 			}
+			d, err := h.st.GetDevice(ctx, serial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := d.Params[tc.obj+"DiagnosticsState"].Value; got != "Complete" {
+				t.Errorf("cached DiagnosticsState = %q, want Complete", got)
+			}
 		})
 	}
 }
@@ -1320,7 +1327,7 @@ func TestPingCloseDuringWaitDoesNotRequeue(t *testing.T) {
 		root: "InternetGatewayDevice.",
 		cur:  &ping,
 	}}
-	inflight := &cwmp.Request{Tag: tag{"task", "pingget"}}
+	inflight := &cwmp.Request{Tag: tag{"task", "diagget"}}
 	sessions.Close(s, inflight)
 
 	ts, _ = h.st.ListTasks(ctx, serial, 10)
@@ -1403,6 +1410,343 @@ func TestPingArgsValidationAndDefaults(t *testing.T) {
 	}
 	if a.Count != 4 || a.TimeoutMS != 1000 || a.Size != 64 {
 		t.Errorf("defaults = %+v, want count 4 timeout 1000 size 64", a)
+	}
+}
+
+// ---- download_test / upload_test ----
+
+// dlParams is a finished TR-143 download as the device reports it.
+func dlParams(obj, state string) map[string]string {
+	return map[string]string{
+		obj + "DiagnosticsState":    state,
+		obj + "ROMTime":             "2026-12-02T10:00:00.000100Z",
+		obj + "BOMTime":             "2026-12-02T10:00:00.100000Z",
+		obj + "EOMTime":             "2026-12-02T10:00:08.492000Z",
+		obj + "TCPOpenRequestTime":  "2026-12-02T10:00:00.000200Z",
+		obj + "TCPOpenResponseTime": "2026-12-02T10:00:00.000300Z",
+		obj + "TestBytesReceived":   "104857600",
+		obj + "TotalBytesReceived":  "105000000",
+		obj + "IPAddressUsed":       "10.0.0.2",
+		obj + "X_HW_Extra":          "vendor",
+	}
+}
+
+func spvMap(set [][3]string) map[string]string {
+	m := map[string]string{}
+	for _, v := range set {
+		m[v[0]] = v[1]
+	}
+	return m
+}
+
+// enqueueAndStart queues one task and runs the session that sends its SPV.
+func enqueueAndStart(t *testing.T, h *harness, serial, name, args string) {
+	t.Helper()
+	if _, err := h.svc.Enqueue(context.Background(), serial, []store.NewTask{{
+		Name: name, Args: json.RawMessage(args),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	h.sess.inform(serial, []string{"2 PERIODIC"})
+	h.sess.run()
+}
+
+func TestDownloadTestTwoSessionFlow(t *testing.T) {
+	cases := []struct{ name, root, obj string }{
+		{"TR-098", "", "InternetGatewayDevice.DownloadDiagnostics."},
+		{"TR-181", "Device.", "Device.IP.Diagnostics.DownloadDiagnostics."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, func(f *fakeCPE) { f.root = tc.root })
+			ctx := context.Background()
+			serial := "48575443BD7589AB"
+			h.sess.inform(serial, []string{"0 BOOTSTRAP", "1 BOOT"})
+			h.sess.run()
+
+			// connections is dropped: the cache does not know NumberOfConnections.
+			if _, err := h.svc.Enqueue(ctx, serial, []store.NewTask{{Name: "download_test",
+				Args: json.RawMessage(`{"url":"http://10.0.0.1/100MB.bin","dscp":0,"connections":4}`)}}); err != nil {
+				t.Fatal(err)
+			}
+			h.sess.inform(serial, []string{"2 PERIODIC"})
+			if n := h.sess.run(); n != 1 {
+				t.Fatalf("answered %d requests, want 1 (download SPV)", n)
+			}
+			sets := h.sess.taskSets()
+			got := spvMap(sets[len(sets)-1])
+			want := map[string]string{
+				tc.obj + "DiagnosticsState": "Requested",
+				tc.obj + "DownloadURL":      "http://10.0.0.1/100MB.bin",
+				tc.obj + "DSCP":             "0",
+			}
+			if len(got) != len(want) {
+				t.Fatalf("SPV = %v, want %v", got, want)
+			}
+			for k, v := range want {
+				if got[k] != v {
+					t.Errorf("SPV %s = %q, want %q", k, got[k], v)
+				}
+			}
+			ts, _ := h.st.ListTasks(ctx, serial, 10)
+			dl := findTask(t, ts, "download_test")
+			if dl.Status != "running" || !strings.Contains(string(dl.Result), `"requested"`) {
+				t.Fatalf("after SPV = %s %s, want running/requested", dl.Status, dl.Result)
+			}
+
+			h.sess.params = dlParams(tc.obj, "Completed")
+			h.sess.inform(serial, []string{"8 DIAGNOSTICS COMPLETE"})
+			if n := h.sess.run(); n != 1 {
+				t.Fatalf("answered %d requests, want 1 (result GPV)", n)
+			}
+			gpvs := h.sess.gpvNames()
+			if last := gpvs[len(gpvs)-1]; len(last) != 1 || last[0] != tc.obj {
+				t.Fatalf("result GPV = %v, want the whole %s object", last, tc.obj)
+			}
+			ts, _ = h.st.ListTasks(ctx, serial, 10)
+			dl = findTask(t, ts, "download_test")
+			if dl.Status != "done" {
+				t.Fatalf("download_test = %s %s %q, want done", dl.Status, dl.Result, dl.Fault)
+			}
+			var res struct {
+				State      string            `json:"state"`
+				Bytes      int64             `json:"bytes"`
+				Total      int64             `json:"total_bytes"`
+				DurationMS int64             `json:"duration_ms"`
+				BPS        int64             `json:"throughput_bps"`
+				IP         string            `json:"ip_address_used"`
+				Raw        map[string]string `json:"raw"`
+			}
+			if err := json.Unmarshal(dl.Result, &res); err != nil {
+				t.Fatal(err)
+			}
+			if res.State != "Completed" || res.Bytes != 104857600 || res.Total != 105000000 ||
+				res.DurationMS != 8392 || res.BPS != 99959581 || res.IP != "10.0.0.2" || res.Raw["X_HW_Extra"] != "vendor" {
+				t.Errorf("result = %s", dl.Result)
+			}
+			d, err := h.st.GetDevice(ctx, serial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := d.Params[tc.obj+"DiagnosticsState"].Value; got != "Completed" {
+				t.Errorf("cached DiagnosticsState = %q, want Completed", got)
+			}
+			if got := d.Params[tc.obj+"DownloadURL"].Value; got != "http://10.0.0.1/100MB.bin" {
+				t.Errorf("cached DownloadURL = %q, want the URL written", got)
+			}
+		})
+	}
+}
+
+// NumberOfConnections is written only when the device's cache shows the leaf.
+func TestDownloadTestConnectionsNeedTheLeaf(t *testing.T) {
+	obj := "InternetGatewayDevice.DownloadDiagnostics."
+	h := newHarness(t, func(f *fakeCPE) {
+		f.params = map[string]string{obj + "NumberOfConnections": "1"}
+	})
+	ctx := context.Background()
+	serial := "48575443BD7589AB"
+	h.sess.inform(serial, []string{"0 BOOTSTRAP", "1 BOOT"})
+	h.sess.run()
+	if _, err := h.svc.Enqueue(ctx, serial, []store.NewTask{{Name: "get", Args: json.RawMessage(`{"paths":["` + obj + `"]}`)}}); err != nil {
+		t.Fatal(err)
+	}
+	h.sess.inform(serial, []string{"2 PERIODIC"})
+	h.sess.run()
+
+	enqueueAndStart(t, h, serial, "download_test", `{"url":"ftp://10.0.0.1/f","connections":4}`)
+	sets := h.sess.taskSets()
+	if got := spvMap(sets[len(sets)-1]); got[obj+"NumberOfConnections"] != "4" || len(got) != 3 {
+		t.Fatalf("SPV = %v, want NumberOfConnections=4", got)
+	}
+}
+
+func TestUploadTestTwoSessionFlow(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	serial := "48575443BD7589AB"
+	obj := "InternetGatewayDevice.UploadDiagnostics."
+	h.sess.inform(serial, []string{"0 BOOTSTRAP", "1 BOOT"})
+	h.sess.run()
+
+	enqueueAndStart(t, h, serial, "upload_test", `{"url":"http://10.0.0.1/up","file_length":10485760,"interface":"wan"}`)
+	sets := h.sess.taskSets()
+	got := spvMap(sets[len(sets)-1])
+	want := map[string]string{
+		obj + "DiagnosticsState": "Requested",
+		obj + "UploadURL":        "http://10.0.0.1/up",
+		obj + "TestFileLength":   "10485760",
+		obj + "Interface":        "wan",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("SPV = %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("SPV %s = %q, want %q", k, got[k], v)
+		}
+	}
+
+	h.sess.params = map[string]string{
+		obj + "DiagnosticsState": "Completed",
+		obj + "BOMTime":          "2026-12-02T10:00:00Z",
+		obj + "EOMTime":          "2026-12-02T10:00:02Z",
+		obj + "TestFileLength":   "10485760",
+		obj + "TotalBytesSent":   "10500000",
+	}
+	h.sess.inform(serial, []string{"8 DIAGNOSTICS COMPLETE"})
+	h.sess.run()
+	ts, _ := h.st.ListTasks(ctx, serial, 10)
+	ul := findTask(t, ts, "upload_test")
+	var res struct {
+		Bytes int64 `json:"bytes"`
+		Total int64 `json:"total_bytes"`
+		BPS   int64 `json:"throughput_bps"`
+	}
+	if ul.Status != "done" || json.Unmarshal(ul.Result, &res) != nil ||
+		res.Bytes != 10485760 || res.Total != 10500000 || res.BPS != 41943040 {
+		t.Fatalf("upload_test = %s %s", ul.Status, ul.Result)
+	}
+}
+
+func TestDownloadTestErrorStateFailsVerbatim(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	serial := "48575443BD7589AB"
+	obj := "InternetGatewayDevice.DownloadDiagnostics."
+	h.sess.inform(serial, []string{"0 BOOTSTRAP", "1 BOOT"})
+	h.sess.run()
+	enqueueAndStart(t, h, serial, "download_test", `{"url":"http://10.0.0.1/missing"}`)
+
+	h.sess.params = dlParams(obj, "Error_TransferFailed")
+	h.sess.inform(serial, []string{"8 DIAGNOSTICS COMPLETE"})
+	h.sess.run()
+	ts, _ := h.st.ListTasks(ctx, serial, 10)
+	dl := findTask(t, ts, "download_test")
+	if dl.Status != "failed" || dl.Fault != "Error_TransferFailed" {
+		t.Fatalf("download_test = %s fault %q, want failed/Error_TransferFailed", dl.Status, dl.Fault)
+	}
+	if !strings.Contains(string(dl.Result), `"raw"`) {
+		t.Errorf("result = %s, want the read kept", dl.Result)
+	}
+}
+
+// One diagnostic at a time: a second one, of any kind, waits pending until the
+// first finishes, then starts.
+func TestSecondDiagnosticWaitsForTheFirst(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	serial := "48575443BD7589AB"
+	obj := "InternetGatewayDevice.DownloadDiagnostics."
+	h.sess.inform(serial, []string{"0 BOOTSTRAP", "1 BOOT"})
+	h.sess.run()
+	enqueueAndStart(t, h, serial, "download_test", `{"url":"http://10.0.0.1/a"}`)
+
+	if _, err := h.svc.Enqueue(ctx, serial, []store.NewTask{
+		{Name: "ping", Args: json.RawMessage(`{"host":"1.1.1.1"}`)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.Enqueue(ctx, serial, []store.NewTask{{Name: "reboot"}}); err != nil {
+		t.Fatal(err)
+	}
+	h.sess.inform(serial, []string{"2 PERIODIC"})
+	if n := h.sess.run(); n != 1 {
+		t.Fatalf("answered %d requests, want 1 (reboot only)", n)
+	}
+	ts, _ := h.st.ListTasks(ctx, serial, 10)
+	if p := findTask(t, ts, "ping"); p.Status != "pending" {
+		t.Fatalf("ping while download waits = %s, want pending", p.Status)
+	}
+
+	// Event 8 completes the download, and the ping starts in the same session.
+	h.sess.params = dlParams(obj, "Completed")
+	h.sess.inform(serial, []string{"8 DIAGNOSTICS COMPLETE"})
+	if n := h.sess.run(); n != 2 {
+		t.Fatalf("answered %d requests, want 2 (download read, ping SPV)", n)
+	}
+	ts, _ = h.st.ListTasks(ctx, serial, 10)
+	if dl := findTask(t, ts, "download_test"); dl.Status != "done" {
+		t.Fatalf("download_test = %s, want done", dl.Status)
+	}
+	p := findTask(t, ts, "ping")
+	if p.Status != "running" || !strings.Contains(string(p.Result), `"requested"`) {
+		t.Fatalf("ping = %s %s, want running/requested", p.Status, p.Result)
+	}
+	if w, err := h.st.WaitingDiagnostic(ctx, p.DeviceID); err != nil || w == nil || w.Name != "ping" {
+		t.Fatalf("waiting = %+v, %v; want the ping", w, err)
+	}
+}
+
+// An 8 DIAGNOSTICS COMPLETE that arrives before the test was requested is for
+// an older diagnostic: the new test starts and is not read in that session.
+func TestStaleDiagnosticsCompleteIsIgnored(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	serial := "48575443BD7589AB"
+	obj := "InternetGatewayDevice.UploadDiagnostics."
+	h.sess.inform(serial, []string{"0 BOOTSTRAP", "1 BOOT"})
+	h.sess.run()
+	if _, err := h.svc.Enqueue(ctx, serial, []store.NewTask{{Name: "upload_test",
+		Args: json.RawMessage(`{"url":"http://10.0.0.1/up","file_length":1000}`)}}); err != nil {
+		t.Fatal(err)
+	}
+	h.sess.params = map[string]string{obj + "DiagnosticsState": "Completed"}
+	h.sess.inform(serial, []string{"8 DIAGNOSTICS COMPLETE"})
+	if n := h.sess.run(); n != 1 {
+		t.Fatalf("answered %d requests, want 1 (upload SPV only)", n)
+	}
+	if len(h.sess.gpvNames()) != 0 {
+		t.Fatalf("GPVs = %v, want no result read", h.sess.gpvNames())
+	}
+	ts, _ := h.st.ListTasks(ctx, serial, 10)
+	if ul := findTask(t, ts, "upload_test"); ul.Status != "running" {
+		t.Fatalf("upload_test = %s %s, want running", ul.Status, ul.Result)
+	}
+}
+
+func TestDownloadTestExpiresWhileWaiting(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	serial := "48575443BD7589AB"
+	h.sess.inform(serial, []string{"0 BOOTSTRAP", "1 BOOT"})
+	h.sess.run()
+	enqueueAndStart(t, h, serial, "download_test", `{"url":"http://10.0.0.1/a"}`)
+
+	ts, _ := h.st.ListTasks(ctx, serial, 10)
+	dl := findTask(t, ts, "download_test")
+	if _, err := h.st.Pool().Exec(ctx,
+		`UPDATE tasks SET expires_at = now() - interval '1 minute' WHERE id = $1`, dl.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := h.st.ExpireTasks(ctx); err != nil || n != 1 {
+		t.Fatalf("ExpireTasks = %d, %v, want 1", n, err)
+	}
+	ts, _ = h.st.ListTasks(ctx, serial, 10)
+	if dl = findTask(t, ts, "download_test"); dl.Status != "expired" {
+		t.Fatalf("download_test = %s, want expired", dl.Status)
+	}
+	// A late event 8 finds nothing waiting and reads nothing.
+	h.sess.inform(serial, []string{"8 DIAGNOSTICS COMPLETE"})
+	if n := h.sess.run(); n != 0 {
+		t.Fatalf("answered %d requests after expiry, want 0", n)
+	}
+}
+
+func TestTransferTestArgsRejectedAtEnqueue(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	serial := "48575443BD7589AB"
+	h.sess.inform(serial, []string{"0 BOOTSTRAP", "1 BOOT"})
+	h.sess.run()
+	for _, tc := range []struct{ name, args, want string }{
+		{"download_test", `{"url":"https://h/x"}`, "scheme"},
+		{"upload_test", `{"url":"http://h/x"}`, "file_length"},
+	} {
+		_, err := h.svc.Enqueue(ctx, serial, []store.NewTask{{Name: tc.name, Args: json.RawMessage(tc.args)}})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s %s: err = %v, want %q", tc.name, tc.args, err, tc.want)
+		}
 	}
 }
 

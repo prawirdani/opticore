@@ -496,3 +496,61 @@ func TestUnsealMigrationClearsSealedCRPassword(t *testing.T) {
 		t.Fatalf("sealed cr_password survived 00006: %q set_at=%v", pass, setAt)
 	}
 }
+
+// Every diagnostic waits in running for 8 DIAGNOSTICS COMPLETE: the device's
+// waiting one is found whatever its kind, and expiry covers all three.
+func TestWaitingDiagnosticAndExpiry(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	in := sampleInform(time.Now().UTC())
+	if _, _, err := s.RecordInform(ctx, in); err != nil {
+		t.Fatalf("RecordInform: %v", err)
+	}
+	if w, err := s.WaitingDiagnostic(ctx, in.ID); err != nil || w != nil {
+		t.Fatalf("WaitingDiagnostic with none = %+v, %v", w, err)
+	}
+	for _, name := range []string{"ping", "download_test", "upload_test"} {
+		created, err := s.CreateTasks(ctx, in.ID, []NewTask{{Name: name}})
+		if err != nil {
+			t.Fatalf("CreateTasks %s: %v", name, err)
+		}
+		id := created[0].ID
+		if err := s.StartTask(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		// Running but not yet requested is not waiting.
+		if w, _ := s.WaitingDiagnostic(ctx, in.ID); w != nil {
+			t.Fatalf("%s: waiting before phase=requested: %+v", name, w)
+		}
+		if err := s.SetTaskResult(ctx, id, []byte(`{"phase":"requested"}`)); err != nil {
+			t.Fatal(err)
+		}
+		w, err := s.WaitingDiagnostic(ctx, in.ID)
+		if err != nil || w == nil || w.ID != id || w.Name != name {
+			t.Fatalf("%s: WaitingDiagnostic = %+v, %v", name, w, err)
+		}
+		if _, err := s.pool.Exec(ctx, `UPDATE tasks SET expires_at = now() - interval '1 minute' WHERE id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.ExpireTasks(ctx); err != nil || n != 1 {
+			t.Fatalf("%s: ExpireTasks = %d, %v, want 1", name, n, err)
+		}
+		if w, _ := s.WaitingDiagnostic(ctx, in.ID); w != nil {
+			t.Fatalf("%s: still waiting after expiry", name)
+		}
+	}
+	// Other running tasks are never expired by the sweep.
+	created, err := s.CreateTasks(ctx, in.ID, []NewTask{{Name: "reboot"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartTask(ctx, created[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE tasks SET expires_at = now() - interval '1 minute' WHERE id = $1`, created[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ExpireTasks(ctx); err != nil || n != 0 {
+		t.Errorf("ExpireTasks on a running reboot = %d, %v, want 0", n, err)
+	}
+}

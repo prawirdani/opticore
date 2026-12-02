@@ -36,6 +36,8 @@ func TestSDKTaskBuildersAccepted(t *testing.T) {
 		{"reboot", client.Reboot()},
 		{"reset", client.Reset()},
 		{"ping", client.Ping("8.8.8.8", client.PingCount(2), client.PingTimeout(time.Second), client.PingSize(64))},
+		{"download_test", client.DownloadTest("http://10.0.0.1/f", client.TransferDSCP(0), client.TransferConnections(2))},
+		{"upload_test", client.UploadTest("ftp://10.0.0.1/u", 1<<20, client.TransferInterface("wan"))},
 	} {
 		tasks, err := c.CreateTasks(ctx, "SDK1", []client.Task{tc.task}, "")
 		if err != nil {

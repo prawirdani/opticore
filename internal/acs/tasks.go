@@ -142,6 +142,26 @@ func (svc *Service) prepare(t *store.NewTask) error {
 			return err
 		}
 		t.Args = b
+	case "download_test":
+		a, err := parseDownloadArgs(t.Args)
+		if err != nil {
+			return err
+		}
+		b, err := json.Marshal(a)
+		if err != nil {
+			return err
+		}
+		t.Args = b
+	case "upload_test":
+		a, err := parseUploadArgs(t.Args)
+		if err != nil {
+			return err
+		}
+		b, err := json.Marshal(a)
+		if err != nil {
+			return err
+		}
+		t.Args = b
 	default:
 		return fmt.Errorf("task %q is not supported yet", t.Name)
 	}

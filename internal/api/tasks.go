@@ -17,6 +17,7 @@ import (
 var taskNames = map[string]bool{
 	"get": true, "set": true, "add_object": true, "delete_object": true,
 	"reboot": true, "reset": true, "ping": true,
+	"download_test": true, "upload_test": true,
 }
 
 var taskStatuses = map[string]bool{

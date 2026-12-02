@@ -57,10 +57,11 @@ type state struct {
 	events       []string
 	informParams map[string]hook.Param
 
-	// ping is the device's waiting ping task; pingReady is set when this
-	// Inform carries 8 DIAGNOSTICS COMPLETE.
-	ping      *store.Task
-	pingReady bool
+	// diag is the device's waiting diagnostic (ping, download_test or
+	// upload_test); diagReady is set when this Inform carries
+	// 8 DIAGNOSTICS COMPLETE.
+	diag      *store.Task
+	diagReady bool
 
 	// hook drives the operator provisioner inside this session (§7).
 	hook     *hookState
@@ -170,7 +171,7 @@ func (h *Sessions) Inform(ctx context.Context, s *cwmp.Session, in *cwmp.Inform)
 			diagComplete = true
 		}
 	}
-	waiting, err := h.Store.WaitingPing(ctx, dev.ID)
+	waiting, err := h.Store.WaitingDiagnostic(ctx, dev.ID)
 	if err != nil {
 		return err
 	}
@@ -182,8 +183,8 @@ func (h *Sessions) Inform(ctx context.Context, s *cwmp.Session, in *cwmp.Inform)
 		instance:  map[string]int{},
 		dead:      map[string]bool{},
 		events:    rec.Events,
-		ping:      waiting,
-		pingReady: diagComplete,
+		diag:      waiting,
+		diagReady: diagComplete,
 	}
 	if h.Hook != nil && client.Matches(rec.Events, h.HookEvents) {
 		st.apiQueue, st.queue = tasks, nil
@@ -229,22 +230,22 @@ func (h *Sessions) Next(ctx context.Context, s *cwmp.Session) (cwmp.Request, boo
 			Tag: tag{kind: "cr"},
 		}, true, nil
 	}
-	// 8 DIAGNOSTICS COMPLETE reads the waiting ping before anything else.
-	if st.ping != nil && st.pingReady {
-		st.pingReady = false
-		if obj, err := pingObject(st.root); err != nil {
-			waiting := st.ping
-			st.ping = nil
+	// 8 DIAGNOSTICS COMPLETE reads the waiting diagnostic before anything else.
+	if st.diag != nil && st.diagReady {
+		st.diagReady = false
+		if names, err := diagRead(st.root, st.diag.Name); err != nil {
+			waiting := st.diag
+			st.diag = nil
 			if err := h.fail(ctx, s, waiting, 0, err.Error()); err != nil {
 				return cwmp.Request{}, false, err
 			}
 		} else {
-			st.cur = st.ping
+			st.cur = st.diag
 			st.steps = nil
 			return cwmp.Request{
 				Kind:  cwmp.ReqGetParameterValues,
-				Names: pingResultNames(obj),
-				Tag:   tag{"task", "pingget"},
+				Names: names,
+				Tag:   tag{"task", "diagget"},
 			}, true, nil
 		}
 	}
@@ -295,11 +296,11 @@ func (h *Sessions) Next(ctx context.Context, s *cwmp.Session) (cwmp.Request, boo
 		}
 		t := st.queue[0]
 		st.queue = st.queue[1:]
-		if t.Name == "ping" && st.ping != nil {
-			continue // one ping per device waits at a time
+		if isDiag(t.Name) && st.diag != nil {
+			continue // one diagnostic per device waits at a time
 		}
-		if t.Name == "ping" {
-			st.pingReady = false // this Inform's 8 event is for an older ping
+		if isDiag(t.Name) {
+			st.diagReady = false // this Inform's 8 event is for an older diagnostic
 		}
 		if t.BatchID != nil && st.dead[*t.BatchID] {
 			continue
@@ -511,7 +512,33 @@ func (h *Sessions) plan(st *state, t *store.Task) ([]cwmp.Request, error) {
 			Kind:   cwmp.ReqSetParameterValues,
 			Values: pingSet(obj, a),
 			Key:    key,
-			Tag:    tag{"task", "pingset"},
+			Tag:    tag{"task", "diagset"},
+		}}, nil
+	case "download_test", "upload_test":
+		obj, err := transferObject(st.root, t.Name)
+		if err != nil {
+			return nil, err
+		}
+		_, hasConns := st.dev.Params[obj+"NumberOfConnections"]
+		var vals []cwmp.ParamValue
+		if t.Name == "download_test" {
+			var a DownloadArgs
+			if err := json.Unmarshal(t.Args, &a); err != nil {
+				return nil, err
+			}
+			vals = transferSet(obj, "DownloadURL", a.URL, 0, a.Interface, a.DSCP, a.EthernetPriority, a.Connections, hasConns)
+		} else {
+			var a UploadArgs
+			if err := json.Unmarshal(t.Args, &a); err != nil {
+				return nil, err
+			}
+			vals = transferSet(obj, "UploadURL", a.URL, a.FileLength, a.Interface, a.DSCP, a.EthernetPriority, a.Connections, hasConns)
+		}
+		return []cwmp.Request{{
+			Kind:   cwmp.ReqSetParameterValues,
+			Values: vals,
+			Key:    key,
+			Tag:    tag{"task", "diagset"},
 		}}, nil
 	}
 	return nil, fmt.Errorf("task %q is not supported yet", t.Name)
@@ -584,6 +611,9 @@ func (h *Sessions) Response(ctx context.Context, s *cwmp.Session, req cwmp.Reque
 	if m.Kind == cwmp.KindFault {
 		st.steps = nil
 		st.cur = nil
+		if tg.step == "diagget" {
+			st.diag = nil // the read failed; the task fails and frees the slot
+		}
 		return h.fault(ctx, s, t, m.Fault)
 	}
 
@@ -645,27 +675,35 @@ func (h *Sessions) Response(ctx context.Context, s *cwmp.Session, req cwmp.Reque
 			res["status"] = m.DeleteObjectResponse.Status
 		}
 		return h.done(ctx, s, t, res)
-	case "pingset":
+	case "diagset":
+		// Cache what was written, as a set does, so the tree shows the request.
+		if err := h.Store.MergeParams(ctx, s.DeviceID, paramCache(req.Values, now)); err != nil {
+			return err
+		}
 		b, _ := json.Marshal(map[string]any{"phase": "requested"})
 		if err := h.Store.SetTaskResult(ctx, t.ID, b); err != nil {
 			return err
 		}
 		st.cur = nil
-		st.ping = t
-		st.pingReady = false
-		h.Logger.Printf("ping requested device=%s task=%d", s.DeviceID, t.ID)
+		st.diag = t
+		st.diagReady = false
+		h.Logger.Printf("diagnostic requested device=%s task=%d name=%s", s.DeviceID, t.ID, t.Name)
 		return nil
-	case "pingget":
+	case "diagget":
 		st.cur = nil
-		st.ping = nil
-		obj, err := pingObject(st.root)
+		st.diag = nil
+		// The result read refreshes the cached object, so the tree stops
+		// showing "Requested" once the test is over.
+		if err := h.Store.MergeParams(ctx, s.DeviceID, paramCache(m.GetParameterValuesResponse.Params, now)); err != nil {
+			return err
+		}
+		state, ok, res, err := diagResult(st.root, t.Name, m.GetParameterValuesResponse.Params)
 		if err != nil {
 			return h.fail(ctx, s, t, 0, err.Error())
 		}
-		state, res := pingResult(obj, m.GetParameterValuesResponse.Params)
 		b, _ := json.Marshal(res)
-		if state == "Complete" {
-			h.Logger.Printf("ping done device=%s task=%d", s.DeviceID, t.ID)
+		if ok {
+			h.Logger.Printf("diagnostic done device=%s task=%d name=%s", s.DeviceID, t.ID, t.Name)
 			return h.Store.FinishTask(ctx, t.ID, "done", b, nil, "")
 		}
 		if state == "" {
@@ -765,14 +803,14 @@ func (h *Sessions) Close(s *cwmp.Session, inflight *cwmp.Request) {
 		tg, _ = inflight.Tag.(tag)
 	}
 	var err error
-	if t.Name == "ping" {
+	if isDiag(t.Name) {
 		var ph struct {
 			Phase string `json:"phase"`
 		}
 		json.Unmarshal(t.Result, &ph)
-		if ph.Phase == "requested" || (inflight != nil && tg.step == "pingget") {
+		if ph.Phase == "requested" || (inflight != nil && tg.step == "diagget") {
 			// The result read was lost; stay waiting for the next event 8 or
-			// expiry rather than re-requesting a ping the device already ran.
+			// expiry rather than re-requesting a test the device already ran.
 			return
 		}
 		// The start SPV is safe to resend: it just re-requests.
@@ -831,6 +869,14 @@ func chunkNames(paths []string, n int) [][]string {
 		out = append(out, cur)
 	}
 	return out
+}
+
+func paramCache(params []cwmp.ParamValue, at time.Time) map[string]store.Param {
+	cache := make(map[string]store.Param, len(params))
+	for _, p := range params {
+		cache[p.Name] = store.Param{Value: p.Value, Type: p.Type, UpdatedAt: &at}
+	}
+	return cache
 }
 
 func faultJSON(code int, msg string, taskID int64) json.RawMessage {

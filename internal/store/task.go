@@ -13,6 +13,7 @@ import (
 var taskNames = map[string]bool{
 	"get": true, "set": true, "add_object": true, "delete_object": true,
 	"reboot": true, "reset": true, "download": true, "ping": true, "revert": true,
+	"download_test": true, "upload_test": true,
 }
 
 var taskStatuses = map[string]bool{
@@ -204,19 +205,23 @@ func (s *Store) ListTasks(ctx context.Context, deviceIDorSerial string, limit in
 	return scanTasks(rows)
 }
 
-// WaitingPing returns the device's running ping that is waiting for
-// 8 DIAGNOSTICS COMPLETE, or nil when there is none.
-func (s *Store) WaitingPing(ctx context.Context, deviceID string) (*Task, error) {
+// diagNames are the tasks that wait in running for 8 DIAGNOSTICS COMPLETE.
+const diagNames = `('ping','download_test','upload_test')`
+
+// WaitingDiagnostic returns the device's running diagnostic (ping,
+// download_test or upload_test) that is waiting for 8 DIAGNOSTICS COMPLETE,
+// or nil when there is none.
+func (s *Store) WaitingDiagnostic(ctx context.Context, deviceID string) (*Task, error) {
 	rows, err := s.pool.Query(ctx, `SELECT `+taskCols+` FROM tasks
-		WHERE device_id = $1 AND name = 'ping' AND status = 'running'
+		WHERE device_id = $1 AND name IN `+diagNames+` AND status = 'running'
 		  AND result->>'phase' = 'requested'
 		ORDER BY id LIMIT 1`, deviceID)
 	if err != nil {
-		return nil, fmt.Errorf("store: waiting ping: %w", err)
+		return nil, fmt.Errorf("store: waiting diagnostic: %w", err)
 	}
 	tasks, err := scanTasks(rows)
 	if err != nil {
-		return nil, fmt.Errorf("store: waiting ping: %w", err)
+		return nil, fmt.Errorf("store: waiting diagnostic: %w", err)
 	}
 	if len(tasks) == 0 {
 		return nil, nil
@@ -238,12 +243,12 @@ func (s *Store) SetTaskResult(ctx context.Context, id int64, result json.RawMess
 }
 
 // ExpireTasks marks runnable-past tasks expired. It is the janitor's sweep.
-// Running pings are included because they wait in running until the device
-// reports 8 DIAGNOSTICS COMPLETE, which may never arrive.
+// Running diagnostics are included because they wait in running until the
+// device reports 8 DIAGNOSTICS COMPLETE, which may never arrive.
 func (s *Store) ExpireTasks(ctx context.Context) (int64, error) {
 	tag, err := s.pool.Exec(ctx, `UPDATE tasks SET status = 'expired', updated_at = now()
 		WHERE expires_at <= now()
-		  AND (status = 'pending' OR (status = 'running' AND name = 'ping'))`)
+		  AND (status = 'pending' OR (status = 'running' AND name IN `+diagNames+`))`)
 	if err != nil {
 		return 0, fmt.Errorf("store: expire tasks: %w", err)
 	}

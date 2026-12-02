@@ -46,6 +46,9 @@ const usage = `usage: opticore [-env-file path] <command> [args]
   task <serial|id> set <path> <value> [type]
   task <serial|id> reboot
   task <serial|id> ping <host>          IPPingDiagnostics; result after 8 DIAGNOSTICS COMPLETE
+  task <serial|id> download-test <url>  TR-143 download speed test (http or ftp URL)
+  task <serial|id> upload-test <url> <bytes>
+                                        TR-143 upload speed test of <bytes> bytes
   task <serial|id> revert <taskId>       re-set the values the task overwrote
   jobs [--json]
   job <id> [--json]
@@ -519,7 +522,7 @@ func cmdTasks(ctx context.Context, args []string) error {
 
 func cmdTask(ctx context.Context, args []string) error {
 	if len(args) < 2 {
-		return errors.New("usage: task <serial|id> get [path]... | set <path> <value> [type] | reboot | ping <host> | revert <taskId>")
+		return errors.New("usage: task <serial|id> get [path]... | set <path> <value> [type] | reboot | ping <host> | download-test <url> | upload-test <url> <bytes> | revert <taskId>")
 	}
 	dev, name, rest := args[0], args[1], args[2:]
 	if name == "revert" {
@@ -556,6 +559,20 @@ func cmdTask(ctx context.Context, args []string) error {
 			return errors.New("usage: task <serial|id> ping <host>")
 		}
 		t = store.NewTask{Name: "ping", Args: mustJSON(acs.PingArgs{Host: rest[0]})}
+	case "download-test":
+		if len(rest) != 1 {
+			return errors.New("usage: task <serial|id> download-test <url>")
+		}
+		t = store.NewTask{Name: "download_test", Args: mustJSON(acs.DownloadArgs{URL: rest[0]})}
+	case "upload-test":
+		if len(rest) != 2 {
+			return errors.New("usage: task <serial|id> upload-test <url> <bytes>")
+		}
+		n, err := strconv.ParseInt(rest[1], 10, 64)
+		if err != nil {
+			return errors.New("bytes must be an integer")
+		}
+		t = store.NewTask{Name: "upload_test", Args: mustJSON(acs.UploadArgs{URL: rest[0], FileLength: n})}
 	default:
 		return fmt.Errorf("unknown task %q", name)
 	}
