@@ -228,7 +228,7 @@ that stays away does not accumulate a queue forever.
 
 **TR-181 is accepted as it comes.** The data-model root is whatever the Inform
 reports first — `InternetGatewayDevice.` for TR-098, `Device.` for TR-181 — and
-the connection-request paths, the ping object and the automatic tree read all
+the connection-request paths, the diagnostics objects and the automatic tree read all
 follow it. A device that exposes both trees gets the one it reported first; that
 is the only TR-181 case not covered, and nothing in the fleet has it.
 
@@ -255,6 +255,8 @@ batch). `args` by name:
 | `reboot` | `{}` |
 | `reset` | `{}` — factory reset |
 | `ping` | `{"host": "8.8.8.8", "count": 4, "timeout_ms": 1000, "size": 64, "interface": ""}` — only `host` is required |
+| `download_test` | `{"url": "http://host/path", "interface": "", "dscp": 0, "ethernet_priority": 0, "connections": 0}` — TR-143 download speed test; only `url` is required |
+| `upload_test` | `{"url": "http://host/path", "file_length": 10485760, "interface": "", "dscp": 0, "ethernet_priority": 0, "connections": 0}` — TR-143 upload speed test; `url` and `file_length` are required |
 
 A `set` reads the old values with a `GetParameterValues` in the same session
 first and stores them in the task's `prev`. A revert queues a new `set` built
@@ -262,13 +264,63 @@ from that `prev`: `POST /v1/devices/{id}/tasks/{taskId}/revert` for one done
 `set`, `POST /v1/jobs/{id}/revert` for every done `set` of a job, as a new job
 with the same `max_parallel`. Sealed values are reverted without being shown.
 
-A `ping` spans two sessions. Opticore sets `IPPingDiagnostics.` (TR-098) or
-`IP.Diagnostics.IPPing.` (TR-181) to `Requested`, and the task stays `running`.
-When the device informs `8 DIAGNOSTICS COMPLETE`, a `GetParameterValues` reads
-the result into the task:
+**Diagnostics** — `ping`, `download_test` and `upload_test` — span two
+sessions. In the first, Opticore sets the device's diagnostics object to
+`Requested` and the task stays `running`. When the device informs
+`8 DIAGNOSTICS COMPLETE`, a `GetParameterValues` in that session reads the
+result into the task. A CPE runs one diagnostic at a time and its event 8 does
+not say which one finished, so a device has at most one waiting: a second
+diagnostic of any kind stays `pending` until the first finishes, fails or
+expires. Other tasks keep running meanwhile. A diagnostic that never completes
+expires with the task, and an event 8 that arrives in the same session as the
+request is taken to be an older test's and ignored.
+
+`ping` uses `IPPingDiagnostics.` (TR-098) or `IP.Diagnostics.IPPing.`
+(TR-181) and reads
 `{"state": "Complete", "success": 4, "failure": 0, "avg_ms": 3, "min_ms": 2, "max_ms": 5}`.
-Any state other than `Complete` fails the task; a ping that never completes
-expires with the task.
+
+`download_test` and `upload_test` use `DownloadDiagnostics.` /
+`UploadDiagnostics.` (TR-098) or `IP.Diagnostics.DownloadDiagnostics.` /
+`IP.Diagnostics.UploadDiagnostics.` (TR-181). The URL is `http://` or `ftp://`
+— TR-143 has no HTTPS — and points at a server you run. The start writes only
+`DiagnosticsState`, the URL, `TestFileLength` for an upload, and the optional
+leaves you gave: an unknown leaf faults the whole set, and vendors differ.
+`connections` is written only when the cached tree shows `NumberOfConnections`.
+`interface` is the full object path of the WAN connection to test, such as
+`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1`.
+Left empty, the device picks the route itself, which may be its management WAN
+rather than the subscriber's; `ip_address_used` shows which one it took, on
+devices that report it.
+The result read takes the whole object:
+
+```json
+{
+  "state": "Completed",
+  "rom_time": "...", "bom_time": "...", "eom_time": "...",
+  "tcp_open_request_time": "...", "tcp_open_response_time": "...",
+  "bytes": 104857600,
+  "total_bytes": 105000000,
+  "duration_ms": 8392,
+  "throughput_bps": 99959581,
+  "ip_address_used": "10.0.0.2",
+  "raw": {"DiagnosticsState": "Completed", "TestBytesReceived": "104857600", "...": "..."}
+}
+```
+
+`bytes` is `TestBytesReceived` for a download and `TestFileLength` for an
+upload; `total_bytes` is `TotalBytesReceived` / `TotalBytesSent`, omitted when
+the device does not report it. `duration_ms` is `EOMTime - BOMTime`, and
+`throughput_bps` is `bytes × 8` over that span, 0 when the span is not
+positive. `raw` holds every leaf read, keyed relative to the object, so vendor
+extensions stay visible. Both the request and the result read also update the
+device's parameter cache, so the tree shows the finished state rather than
+`Requested`.
+
+Success is `Complete` for a ping and `Completed` for a transfer test, as the
+standards spell them. Any other state fails the task with the device's own
+state string as the fault (`Error_CannotResolveHostName`,
+`Error_TransferFailed`, `Error_Timeout`, a vendor value), and the parsed result
+is kept.
 
 Nothing is masked. Values written to `password`, `passphrase`, `secret`, `psk`
 or `key` leaves — PPPoE passwords, WiFi keys — and the connection-request
@@ -385,7 +437,12 @@ returns the original rows instead of queueing twice.
 Builders: `Get(paths...)` (no path reads every parameter under the device
 root), `Set(values...)`, `AddObject(path)`, `DeleteObject(path)`, `Reboot()`,
 `Reset()`, `Ping(host, opts...)` with `PingCount`, `PingTimeout`, `PingSize`
-and `PingInterface`.
+and `PingInterface`, `DownloadTest(url, opts...)` and
+`UploadTest(url, fileLength, opts...)` with `TransferInterface`,
+`TransferDSCP`, `TransferPriority` and `TransferConnections`.
+`DiagnosticResultOf(task)` decodes a finished transfer test into a
+`*DiagnosticResult` (`ThroughputBPS`, `DurationMS`, `Bytes`, `Raw`, …); it
+returns nil while the test is still waiting.
 
 Creating tasks wakes the device. To poll one to its end:
 
@@ -566,6 +623,8 @@ opticore task <serial|id> get [path]...        no path: every parameter
 opticore task <serial|id> set <path> <value> [type]
 opticore task <serial|id> reboot
 opticore task <serial|id> ping <host>
+opticore task <serial|id> download-test <url>
+opticore task <serial|id> upload-test <url> <bytes>
 opticore task <serial|id> revert <taskId>
 opticore jobs | job <id> | job cancel <id> | job revert <id>
 opticore wake <serial|id>                      connection request only
